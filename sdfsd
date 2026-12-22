@@ -1,0 +1,364 @@
+-- ============================================================
+--  AutoPlay + Random Input + GUI  (непрерывный режим)
+--  Жмёт Play (снизу по центру) -> рандомные кнопки ->
+--  после матча ловит Play Again -> по кругу
+-- ============================================================
+
+if _G.AutoPlayCleanup then pcall(_G.AutoPlayCleanup) end
+_G.StopAutoPlay = false
+
+local CONFIG = {
+    PlayWords = {
+        "play", "играть", "игра", "start", "старт", "match", "поиск",
+        "find", "ready", "готов", "join", "quick", "battle",
+        "начать", "в бой", "queue", "again", "ещё", "еще", "заново",
+    },
+    InputDelay  = 0.12,
+    MoveMin     = 0.25,
+    MoveMax     = 0.90,
+    ScanEvery   = 0.20,
+    -- зона "снизу по центру" для приоритета кнопки Play
+    BottomYFrac = 0.55,   -- ниже 55% высоты экрана
+    CenterXFrac = 0.30,   -- в пределах ±30% от центра по X
+}
+
+local Players = game:GetService("Players")
+local VIM     = game:GetService("VirtualInputManager")
+local VU      = game:GetService("VirtualUser")
+local lp      = Players.LocalPlayer
+
+local function log(...) print("[AutoPlay]", ...) end
+
+local function safe(fn)
+    local ok, err = pcall(fn)
+    if not ok then warn("[AutoPlay] ввод: " .. tostring(err)) end
+    return ok
+end
+
+-- ==================== GUI ====================
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoPlayGUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = lp:WaitForChild("PlayerGui")
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 240, 0, 150)
+frame.Position = UDim2.new(0, 20, 0, 20)
+frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+frame.BackgroundTransparency = 0.1
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 30)
+title.BackgroundTransparency = 1
+title.Text = "AutoPlay"
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.Parent = frame
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 26)
+status.Position = UDim2.new(0, 10, 0, 32)
+status.BackgroundTransparency = 1
+status.Text = "Остановлен"
+status.TextColor3 = Color3.fromRGB(180, 180, 190)
+status.Font = Enum.Font.Gotham
+status.TextSize = 13
+status.TextWrapped = true
+status.Parent = frame
+
+local counter = Instance.new("TextLabel")
+counter.Size = UDim2.new(1, -20, 0, 22)
+counter.Position = UDim2.new(0, 10, 0, 58)
+counter.BackgroundTransparency = 1
+counter.Text = "Матчей: 0"
+counter.TextColor3 = Color3.fromRGB(160, 220, 160)
+counter.Font = Enum.Font.Gotham
+counter.TextSize = 13
+counter.Parent = frame
+
+local btnStart = Instance.new("TextButton")
+btnStart.Size = UDim2.new(0.45, -10, 0, 40)
+btnStart.Position = UDim2.new(0, 10, 1, -50)
+btnStart.BackgroundColor3 = Color3.fromRGB(45, 130, 70)
+btnStart.Text = "Start"
+btnStart.TextColor3 = Color3.new(1, 1, 1)
+btnStart.Font = Enum.Font.GothamBold
+btnStart.TextSize = 14
+btnStart.BorderSizePixel = 0
+btnStart.Parent = frame
+Instance.new("UICorner", btnStart).CornerRadius = UDim.new(0, 8)
+
+local btnStop = Instance.new("TextButton")
+btnStop.Size = UDim2.new(0.45, -10, 0, 40)
+btnStop.Position = UDim2.new(1, -10 - 0.45 * 240 + 10, 1, -50)
+btnStop.Position = UDim2.new(0.55, 0, 1, -50)
+btnStop.BackgroundColor3 = Color3.fromRGB(140, 45, 45)
+btnStop.Text = "Stop"
+btnStop.TextColor3 = Color3.new(1, 1, 1)
+btnStop.Font = Enum.Font.GothamBold
+btnStop.TextSize = 14
+btnStop.BorderSizePixel = 0
+btnStop.Parent = frame
+Instance.new("UICorner", btnStop).CornerRadius = UDim.new(0, 8)
+
+local matchCount = 0
+local function setStatus(s) status.Text = s end
+local function setCount()
+    counter.Text = "Матчей: " .. tostring(matchCount)
+end
+
+-- ==================== поиск кнопок Play ====================
+
+local function norm(s) return string.lower(tostring(s or "")) end
+
+local function textMatches(text)
+    local t = norm(text)
+    if t == "" then return false end
+    for _, w in ipairs(CONFIG.PlayWords) do
+        if string.find(t, w, 1, true) then return true end
+    end
+    return false
+end
+
+local function isShown(obj)
+    local pg = lp:FindFirstChild("PlayerGui")
+    local cur = obj
+    while cur and cur ~= pg do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function viewport()
+    local cam = workspace.CurrentCamera
+    return (cam and cam.ViewportSize) or Vector2.new(1280, 720)
+end
+
+-- Возвращает список кнопок Play и ФЛАГ приоритетной (снизу по центру)
+local function findPlayButtons()
+    local res = {}
+    local vp = viewport()
+    local cx, cy = vp.X / 2, vp.Y / 2
+
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return res end
+
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d ~= gui and d:IsA("GuiButton") and isShown(d) then
+            local pos, size = d.AbsolutePosition, d.AbsoluteSize
+            if size.X > 2 and size.Y > 2 and pos.X > -1000 and pos.Y > -1000 then
+                local hit = textMatches(d.Name)
+                if d:IsA("TextButton") and textMatches(d.Text) then hit = true end
+                if not hit then
+                    local lbl = d:FindFirstChildWhichIsA("TextLabel", true)
+                    if lbl and textMatches(lbl.Text) then hit = true end
+                end
+
+                if hit then
+                    local mx, my = pos.X + size.X / 2, pos.Y + size.Y / 2
+                    local bottomCenter =
+                        (my >= vp.Y * CONFIG.BottomYFrac) and
+                        (math.abs(mx - cx) <= vp.X * CONFIG.CenterXFrac)
+
+                    table.insert(res, {
+                        button = d,
+                        x = mx, y = my,
+                        area = size.X * size.Y,
+                        bottomCenter = bottomCenter,
+                    })
+                end
+            end
+        end
+    end
+
+    -- сортируем: сначала приоритет «снизу по центру», потом по площади
+    table.sort(res, function(a, b)
+        if a.bottomCenter ~= b.bottomCenter then
+            return a.bottomCenter
+        end
+        return a.area > b.area
+    end)
+
+    return res
+end
+
+-- ==================== ввод ====================
+
+local function clickAt(x, y, button)
+    button = button or 0
+    safe(function() VIM:SendMouseMoveEvent(x, y, false, game) end)
+    task.wait(0.03)
+    safe(function() VIM:SendMouseButtonEvent(x, y, button, true, game, 0) end)
+    task.wait(0.03)
+    safe(function() VIM:SendMouseButtonEvent(x, y, button, false, game, 0) end)
+end
+
+local function holdKey(key, dur)
+    safe(function() VU:KeyDown(key) end)
+    task.wait(dur)
+    safe(function() VU:KeyUp(key) end)
+end
+
+local K = Enum.KeyCode
+
+local function randomDuration()
+    return math.random() * (CONFIG.MoveMax - CONFIG.MoveMin) + CONFIG.MoveMin
+end
+
+local function randomAction()
+    local r = math.random()
+        if r < 0.50 then
+        holdKey(K.W, randomDuration())
+    elseif r < 0.62 then
+        holdKey((math.random() < 0.5) and K.A or K.D, randomDuration() * 0.7)
+    elseif r < 0.68 then
+        holdKey(K.S, randomDuration() * 0.7)
+    elseif r < 0.82 then
+        holdKey(K.Space, 0.08)
+        task.wait(math.random() * 0.25 + 0.08)
+    elseif r < 0.94 then
+        local vp = viewport()
+        local x = math.random(60, math.max(61, math.floor(vp.X - 60)))
+        local y = math.random(60, math.max(61, math.floor(vp.Y - 60)))
+        clickAt(x, y, 0)
+    else
+        local vp = viewport()
+        local cx, cy = vp.X / 2, vp.Y / 2
+        safe(function() VIM:SendMouseButtonEvent(cx, cy, 1, true, game, 0) end)
+        task.wait(0.08)
+        safe(function()
+            VIM:SendMouseMoveEvent(cx + math.random(-220, 220),
+                                   cy + math.random(-90, 90), true, game)
+        end)
+        task.wait(0.12)
+        safe(function() VIM:SendMouseButtonEvent(cx, cy, 1, false, game, 0) end)
+    end
+end
+
+-- ==================== логика ====================
+
+local running = false
+local stopFlag = false
+
+local function waitLoaded()
+    local t0 = tick()
+    while not game:IsLoaded() and tick() - t0 < 60 do task.wait(0.25) end
+    task.wait(1)
+end
+
+-- кликаем Play, пока кнопка не пропадёт (матч начался)
+local function clickPlayUntilStart()
+    setStatus("Ищу/жму Play...")
+    local lastClick = 0
+    local goneSince = nil
+    local start = tick()
+
+    while not stopFlag do
+        local btns = findPlayButtons()
+
+        if #btns > 0 then
+            goneSince = nil
+            local best = btns[1]
+            if tick() - lastClick > 1.0 then
+                log("Жму Play в точке:", math.floor(best.x), math.floor(best.y),
+                    "bottomCenter=", best.bottomCenter)
+                clickAt(best.x, best.y, 0)
+                lastClick = tick()
+            end
+        else
+            -- кнопки нет -> считаем, что матч начался
+            goneSince = goneSince or tick()
+            if tick() - goneSince > 1.5 and tick() - start > 2 then
+                return true
+            end
+        end
+
+        task.wait(CONFIG.ScanEvery)
+    end
+    return false
+end
+
+-- играем, пока не появится Play Again / Play
+local function playUntilEnd()
+    setStatus("Матч идёт — рандомный ввод")
+    local sincePlay = tick()
+    local lastScan = tick()
+    local sawButton = false
+
+    while not stopFlag do
+        randomAction()
+
+        if tick() - lastScan > 1.2 and tick() - sincePlay > 2 then
+            lastScan = tick()
+            local btns = findPlayButtons()
+            if #btns > 0 then
+                -- кнопка Play/Play Again появилась -> матч закончился
+                sawButton = true
+                return sawButton
+            end
+        end
+
+        task.wait(CONFIG.InputDelay)
+    end
+    return false
+end
+
+local function mainLoop()
+    waitLoaded()
+    while not stopFlag do
+        -- 1) ждём и жмём Play (снизу по центру) до старта матча
+        if not clickPlayUntilStart() then break end
+
+        -- 2) играем до появления Play Again
+        if not playUntilEnd() then break end
+
+        matchCount = matchCount + 1
+        setCount()
+
+        -- 3) сразу цикл: клик по Play Again и т.д.
+        task.wait(0.3)
+    end
+end
+
+local function startScript()
+    if running then return end
+    running = true
+    stopFlag = false
+    setStatus("Запуск...")
+    task.spawn(function()
+        local ok, err = pcall(mainLoop)
+                if not ok then
+            warn("[AutoPlay] ошибка цикла: " .. tostring(err))
+            setStatus("Ошибка (см. консоль)")
+        end
+        running = false
+        if stopFlag then setStatus("Остановлен") end
+    end)
+end
+
+local function stopScript()
+    stopFlag = true
+    setStatus("Остановка...")
+end
+
+btnStart.MouseButton1Click:Connect(startScript)
+btnStop.MouseButton1Click:Connect(stopScript)
+
+_G.StopAutoPlay = function() stopScript() end
+_G.AutoPlayCleanup = function()
+    stopFlag = true
+    task.wait(0.3)
+    if gui then gui:Destroy() end
+end
+
+setStatus("Готов. Нажми Start")
+log("GUI загружен. Нажми Start в окне.")
