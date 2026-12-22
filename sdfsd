@@ -1,55 +1,121 @@
+
+```lua
 local Players = game:GetService("Players")
 local VIM = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterPack = game:GetService("StarterPack")
+
 local LP = Players.LocalPlayer
 
 local CFG = {
-    PUNCH = Enum.KeyCode.F,
-    BLOCK = Enum.KeyCode.G,
+    BLOCK = Enum.KeyCode.F,
     DODGE = Enum.KeyCode.Space,
     LEFT  = Enum.KeyCode.A,
     RIGHT = Enum.KeyCode.D,
     FWD   = Enum.KeyCode.W,
-    BACK  = Enum.KeyCode.S,
 
     ATTACK_DIST = 9,
     GUARD_DIST  = 12,
-    REACT_MIN = 0.16,   -- мінімальна реакція
-    REACT_MAX = 0.34,   -- максимальна реакція
+    CHASE_DIST  = 40,
+
+    REACT_MIN = 0.16,
+    REACT_MAX = 0.34,
     BLOCK_HOLD = 0.30,
-    MISS_CHANCE = 0.10, -- шанс "промахнутись"
+    REACT_CHANCE = 0.85, -- 85% шанс зреагувати, 15% пропустити
+    MISS_CHANCE = 0.10,
     FEINT_CHANCE = 0.22,
+
+    AUTO_AIM_CAMERA = true,       -- повертати камеру в бік суперника
+    FALLBACK_ACTION_DETECT = true,-- реагувати на невідомі Action-анімації поблизу
+    DEBUG = true,
 }
 
--- ===== ввід =====
-local function down(k) VIM:SendKeyEvent(true, k, false, game) end
-local function up(k)   VIM:SendKeyEvent(false, k, false, game) end
+-- Сюди можна вписати конкретні rbxassetid:// з консолі, якщо гра ховає назви анімацій
+local PUNCH_IDS = {
+    -- ["rbxassetid://123456789"] = true,
+}
+local DODGE_IDS = {}
+local BLOCK_IDS = {}
+
+local function log(...)
+    if CFG.DEBUG then
+        print("[BOT]", ...)
+    end
+end
+
+-- ===== Керування вводом =====
+local heldKeys = {}
+
+local function down(k)
+    if not heldKeys[k] then
+        heldKeys[k] = true
+        VIM:SendKeyEvent(true, k, false, game)
+    end
+end
+
+local function up(k)
+    if heldKeys[k] then
+        heldKeys[k] = false
+        VIM:SendKeyEvent(false, k, false, game)
+    end
+end
+
+local function releaseAllKeys()
+    for k, isDown in pairs(heldKeys) do
+        if isDown then
+            VIM:SendKeyEvent(false, k, false, game)
+            heldKeys[k] = false
+        end
+    end
+end
 
 local function tap(k, t)
-    down(k); task.wait(t or 0.05); up(k)
+    down(k)
+    task.wait(t or 0.05)
+    up(k)
 end
 
-local function clickAt(x, y)
-    VIM:SendMouseMoveEvent(x, y, game)
-    task.wait(math.random(20, 60) / 1000)
-    VIM:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, true, game)
-    task.wait(math.random(40, 90) / 1000)
-    VIM:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, false, game)
+local function clickAt(x, y, hold)
+    local ix, iy = math.floor(x), math.floor(y)
+    VIM:SendMouseMoveEvent(ix, iy, game)
+    task.wait(math.random(15, 40) / 1000)
+    -- 0 = ліва кнопка миші (ЛКМ), останній аргумент 0 = repeatCount
+    VIM:SendMouseButtonEvent(ix, iy, 0, true, game, 0)
+    task.wait(hold or (math.random(40, 80) / 1000))
+    VIM:SendMouseButtonEvent(ix, iy, 0, false, game, 0)
 end
 
--- ===== перевірка видимості кнопки =====
-local function visible(o)
+local function leftClick(hold)
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    clickAt(vp.X / 2, vp.Y / 2, hold)
+end
+
+-- ===== Робота з UI =====
+local function getScreenGuiAndVisibility(o)
     local x = o
+    local screenGui = nil
     while x and x ~= game do
-        if x:IsA("GuiObject") and not x.Visible then return false end
-        if x:IsA("ScreenGui") and not x.Enabled then return false end
+        if x:IsA("GuiObject") and not x.Visible then
+            return false, nil
+        end
+        if x:IsA("ScreenGui") then
+            if not x.Enabled then return false, nil end
+            screenGui = x
+        end
         x = x.Parent
     end
-    return true
+    return true, screenGui
 end
 
 local function textOf(o)
     local t = ""
-    if o:IsA("TextLabel") or o:IsA("TextButton") then t = t .. o.Text end
+    if o:IsA("TextLabel") or o:IsA("TextButton") then
+        t = t .. " " .. o.Text
+    end
     for _, c in ipairs(o:GetDescendants()) do
         if c:IsA("TextLabel") or c:IsA("TextButton") then
             t = t .. " " .. c.Text
@@ -58,22 +124,29 @@ local function textOf(o)
     return t:upper()
 end
 
--- ===== універсальний клік по кнопці =====
 local function clickButton(patterns)
     local pg = LP:FindFirstChild("PlayerGui")
     if not pg then return false end
+
+    local inset = GuiService:GetGuiInset()
+
     for _, g in ipairs(pg:GetDescendants()) do
-        if (g:IsA("ImageButton") or g:IsA("TextButton")) and visible(g) then
-            local sz = g.AbsoluteSize
-            if sz.X > 8 and sz.Y > 8 then
-                local txt = textOf(g)
-                local name = g.Name:upper()
-                for _, p in ipairs(patterns) do
-                    if txt:find(p, 1, true) or name:find(p, 1, true) then
-                        local c = g.AbsolutePosition + sz / 2
-                        if c.X > 0 and c.Y > 0 then
-                            clickAt(c.X, c.Y)
-                            return true
+        if g:IsA("ImageButton") or g:IsA("TextButton") then
+            local isVis, screenGui = getScreenGuiAndVisibility(g)
+            if isVis then
+                local sz = g.AbsoluteSize
+                if sz.X > 8 and sz.Y > 8 then
+                    local txt = textOf(g)
+                    local name = g.Name:upper()
+                    for _, p in ipairs(patterns) do
+                        if txt:find(p, 1, true) or name:find(p, 1, true) then
+                            local offset = (screenGui and screenGui.IgnoreGuiInset) and Vector2.zero or inset
+                            local c = g.AbsolutePosition + (sz / 2) + offset
+                            if c.X > 0 and c.Y > 0 then
+                                log("Клік по кнопці:", p, "name=", g.Name, "pos=", c)
+                                clickAt(c.X, c.Y)
+                                return true
+                            end
                         end
                     end
                 end
@@ -83,138 +156,297 @@ local function clickButton(patterns)
     return false
 end
 
--- ===== автовхід у бій =====
-task.spawn(function()
-    local pats = {"PLAY AGAIN", "REMATCH", "PLAY", "QUICK PLAY", "1V1", "START"}
-    while task.wait(0.8) do
-        if clickButton(pats) then
-            task.wait(math.random(350, 700) / 1000)
-        end
-    end
-end)
-
--- ===== суперник =====
+-- ===== Пошук суперника =====
 local function getOpponent()
     local my = LP.Character
-    if not my or not my:FindFirstChild("HumanoidRootPart") then return nil end
+    local myHum = my and my:FindFirstChildOfClass("Humanoid")
+    local myRoot = my and my:FindFirstChild("HumanoidRootPart")
+    if not myHum or not myRoot or myHum.Health <= 0 then
+        return nil, nil
+    end
+
     local best, bestD
     for _, pl in ipairs(Players:GetPlayers()) do
         if pl ~= LP and pl.Character then
             local h = pl.Character:FindFirstChildOfClass("Humanoid")
             local rp = pl.Character:FindFirstChild("HumanoidRootPart")
             if h and rp and h.Health > 0 then
-                local d = (rp.Position - my.HumanoidRootPart.Position).Magnitude
-                                if not bestD or d < bestD then best, bestD = pl.Character, d end
+                local d = (rp.Position - myRoot.Position).Magnitude
+                if not bestD or d < bestD then
+                    best, bestD = pl.Character, d
+                end
             end
         end
     end
     return best, bestD
 end
 
--- ===== відстеження анімацій =====
-local PUNCH_W = {"punch","jab","straight","hook","cross","upper","swing","heavy"}
-local DODGE_W = {"dodge","dash","weave","slip","side"}
-local BLOCK_W = {"block","guard"}
+-- Автовхід у бій (тільки коли немає активного суперника поруч)
+task.spawn(function()
+    local pats = {"PLAY AGAIN", "REMATCH", "QUICK PLAY", "1V1", "FIGHT", "START", "PLAY"}
+    while task.wait(1.0) do
+        local opp, dist = getOpponent()
+        if not opp or (dist and dist > CFG.CHASE_DIST) then
+            if clickButton(pats) then
+                log("Натиснув кнопку старту")
+                task.wait(math.random(400, 800) / 1000)
+            end
+        end
+    end
+end)
 
-local watched, oppAnim = nil, nil
+-- ===== Наведення камери на суперника =====
+RunService:BindToRenderStep("BotAimCamera", Enum.RenderPriority.Camera.Value + 1, function()
+    if not CFG.AUTO_AIM_CAMERA then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local opp, dist = getOpponent()
+    if opp and dist and dist < CFG.CHASE_DIST then
+        local oppRoot = opp:FindFirstChild("HumanoidRootPart")
+        if oppRoot then
+            local camPos = cam.CFrame.Position
+            -- Дивимося в бік суперника, зберігаючи зручну висоту погляду
+            local lookTarget = Vector3.new(oppRoot.Position.X, oppRoot.Position.Y + 1.5, oppRoot.Position.Z)
+            if (lookTarget - camPos).Magnitude > 0.5 then
+                local goalCF = CFrame.lookAt(camPos, lookTarget)
+                cam.CFrame = cam.CFrame:Lerp(goalCF, 0.25)
+            end
+        end
+    end
+end)
+
+-- ===== Кеш назв анімацій та відстеження суперника =====
+local PUNCH_W = {"punch", "jab", "straight", "hook", "cross", "upper", "swing", "heavy", "attack", "combo", "m1", "m2"}
+local DODGE_W = {"dodge", "dash", "weave", "slip", "side", "evade"}
+local BLOCK_W = {"block", "guard", "parry"}
+
+local animIdToName = {}
+
+local function indexAnimationsIn(container)
+    if not container then return end
+    for _, inst in ipairs(container:GetDescendants()) do
+        if inst:IsA("Animation") and inst.AnimationId ~= "" and inst.Name ~= "Animation" then
+            animIdToName[inst.AnimationId] = inst.Name:lower()
+        end
+    end
+end
+
+indexAnimationsIn(ReplicatedStorage)
+indexAnimationsIn(StarterPack)
+
+local watchedChar = nil
+local animConn = nil
 local lastPunch, lastDodge, lastBlock = 0, 0, 0
 
+local function matchesAny(str, words)
+    for _, w in ipairs(words) do
+        if str:find(w, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function watch(char)
-    if char == watched then return end
-    watched = char
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    oppAnim = hum and hum:FindFirstChildOfClass("Animator")
-    if not oppAnim then return end
-    oppAnim.AnimationPlayed:Connect(function(tr)
-        local n = ((tr.Animation and tr.Animation.Name) or ""):lower()
-        for _, w in ipairs(PUNCH_W) do if n:find(w) then lastPunch = tick() return end end
-        for _, w in ipairs(DODGE_W) do if n:find(w) then lastDodge = tick() return end end
-        for _, w in ipairs(BLOCK_W) do if n:find(w) then lastBlock = tick() return end end
+    if char == watchedChar then return end
+    watchedChar = char
+
+    if animConn then
+        animConn:Disconnect()
+        animConn = nil
+    end
+
+    if not char then return end
+    indexAnimationsIn(char)
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return end
+
+    animConn = animator.AnimationPlayed:Connect(function(tr)
+        local anim = tr.Animation
+        local animId = anim and anim.AnimationId or ""
+        local rawName = (anim and anim.Name or ""):lower()
+        local cachedName = animIdToName[animId] or ""
+        local combinedName = rawName .. " " .. cachedName
+
+        local now = os.clock()
+
+        -- 1. Перевірка за явними ID або ключовими словами в назві
+        if PUNCH_IDS[animId] or matchesAny(combinedName, PUNCH_W) then
+            lastPunch = now
+            return
+        elseif DODGE_IDS[animId] or matchesAny(combinedName, DODGE_W) then
+            lastDodge = now
+            return
+        elseif BLOCK_IDS[animId] or matchesAny(combinedName, BLOCK_W) then
+            lastBlock = now
+            return
+        end
+
+        -- 2. Резервна евристика, якщо гра приховує назви анімацій (Name == "Animation")
+        if CFG.FALLBACK_ACTION_DETECT then
+            local pr = tr.Priority
+            local isAction = (pr == Enum.AnimationPriority.Action
+                or pr == Enum.AnimationPriority.Action2
+                or pr == Enum.AnimationPriority.Action3
+                or pr == Enum.AnimationPriority.Action4)
+
+            if isAction then
+                if tr.Looped then
+                    lastBlock = now
+                else
+                    local rp = char:FindFirstChild("HumanoidRootPart")
+                    local speed = rp and rp.AssemblyLinearVelocity.Magnitude or 0
+                    if speed > 22 then
+                        lastDodge = now
+                    else
+                        lastPunch = now
+                    end
+                end
+                log("Евристика анімації:", animId, "Looped=", tr.Looped, "Priority=", pr.Name)
+            end
+        end
     end)
 end
 
--- ===== людині-подібні дії =====
+-- ===== Бойові дії =====
+local pendingReact = 0
+
+local function needImmediateDefense()
+    return pendingReact > 0 and os.clock() >= pendingReact
+end
+
 local function doBlock()
+    up(CFG.FWD)
     down(CFG.BLOCK)
     task.wait(CFG.BLOCK_HOLD + math.random(-5, 8) / 100)
     up(CFG.BLOCK)
 end
 
 local function doDodge()
+    up(CFG.FWD)
     local side = math.random() < 0.5 and CFG.LEFT or CFG.RIGHT
-    down(side); down(CFG.DODGE)
+    down(side)
+    down(CFG.DODGE)
     task.wait(math.random(8, 14) / 100)
     up(CFG.DODGE)
     task.wait(math.random(10, 16) / 100)
     up(side)
 end
 
+local function strafe()
+    up(CFG.FWD)
+    local k = math.random() < 0.5 and CFG.LEFT or CFG.RIGHT
+    tap(k, math.random(12, 26) / 100)
+end
+
 local function doAttack(feint)
+    up(CFG.FWD)
     local n = math.random(1, 3)
     for i = 1, n do
-        if math.random() < CFG.MISS_CHANCE then
-            task.wait(math.random(12, 22) / 100)   -- "задумався"
+        -- Перериваємо серію ударів, якщо треба терміново захищатися
+        if needImmediateDefense() then
+            log("Перервав атаку для захисту")
+            return
         end
-        tap(CFG.PUNCH, math.random(4, 7) / 100)
-        task.wait(math.random(24, 40) / 100)
+
+        if math.random() < CFG.MISS_CHANCE then
+            task.wait(math.random(12, 22) / 100)
+        end
+
+        leftClick()
+
+        -- Дробимо очікування, щоб вчасно помітити зустрічний удар
+        local waitEnd = os.clock() + (math.random(24, 38) / 100)
+        while os.clock() < waitEnd do
+            if needImmediateDefense() then return end
+            task.wait(0.03)
+        end
+
         if feint and i == 1 and math.random() < 0.6 then
             tap(CFG.BLOCK, 0.12)
-            task.wait(0.06)
+            task.wait(0.05)
         end
     end
-    task.wait(math.random(20, 45) / 100)
 end
 
-local function strafe()
-    local k = math.random() < 0.5 and CFG.LEFT or CFG.RIGHT
-    tap(k, math.random(12, 28) / 100)
-end
-
--- ===== основний AI =====
-local pendingReact, nextAttack = 0, 0
+-- ===== Основний цикл AI =====
+local handledPunchTime = 0
+local nextAttack = 0
 
 task.spawn(function()
-    while task.wait(0.04) do
+    log("Бот запущено")
+    while task.wait(0.03) do
         local opp, dist = getOpponent()
+
         if opp and dist then
             watch(opp)
+            local now = os.clock()
 
-            -- побачили удар → плануємо реакцію з затримкою
-            if dist < CFG.GUARD_DIST and (tick() - lastPunch) < 0.25 then
-                if pendingReact < tick() - 0.5 then
-                    pendingReact = tick()
-                        + CFG.REACT_MIN
-                        + math.random() * (CFG.REACT_MAX - CFG.REACT_MIN)
+            -- Планування реакції на новий удар суперника (рівно один раз на кожен удар)
+            if lastPunch > handledPunchTime and dist < CFG.GUARD_DIST and (now - lastPunch) < 0.25 then
+                handledPunchTime = lastPunch
+                if math.random() < CFG.REACT_CHANCE then
+                    pendingReact = now + CFG.REACT_MIN + math.random() * (CFG.REACT_MAX - CFG.REACT_MIN)
+                else
+                    log("Удар пропущено за шансом REACT_CHANCE")
                 end
             end
 
-            -- виконуємо реакцію, коли час прийшов
-            if pendingReact > 0 and tick() >= pendingReact then
+            -- 1. Пріоритет: Захист
+            if needImmediateDefense() then
                 pendingReact = 0
-                if math.random() < 0.85 then          -- 15% шанс "не встиг"
-                    if math.random() < 0.55 then doDodge() else doBlock() end
+                if math.random() < 0.55 then
+                    doDodge()
+                else
+                    doBlock()
                 end
 
+            -- 2. Дистанція атаки
             elseif dist < CFG.ATTACK_DIST then
-                if tick() >= nextAttack then
-                    local oppBlocking = (tick() - lastBlock) < 0.7
-                    local oppDodging  = (tick() - lastDodge) < 0.5
+                up(CFG.FWD)
+                if now >= nextAttack then
+                    local oppBlocking = (now - lastBlock) < 0.7
+                    local oppDodging  = (now - lastDodge) < 0.5
+
                     if oppBlocking then
-                        doAttack(true)                -- фінт проти блока
+                        doAttack(true)
                     elseif oppDodging then
-                        task.wait(math.random(20, 35) / 100)
-                        doAttack(false)
-                                            else
+                        task.wait(math.random(18, 30) / 100)
+                        if not needImmediateDefense() then
+                            doAttack(false)
+                        end
+                    else
                         doAttack(math.random() < CFG.FEINT_CHANCE)
-                        if math.random() < 0.35 then strafe() end
+                        if not needImmediateDefense() and math.random() < 0.35 then
+                            strafe()
+                        end
                     end
-                    nextAttack = tick() + math.random(35, 65) / 100
+                    nextAttack = os.clock() + math.random(35, 65) / 100
                 end
 
-            elseif dist < 40 then
-                tap(CFG.FWD, math.random(12, 22) / 100)
-                if math.random() < 0.25 then strafe() end
+            -- 3. Зближення з суперником
+            elseif dist < CFG.CHASE_DIST then
+                down(CFG.FWD)
+                if math.random() < 0.06 then
+                    strafe()
+                    down(CFG.FWD)
+                end
+            else
+                up(CFG.FWD)
             end
+        else
+            watch(nil)
+            releaseAllKeys()
         end
     end
 end)
+```
+
+---
+
+### Важливі нюанси при запуску:
+1. **Права доступу `VirtualInputManager`**: у звичайному `LocalScript` всередині гри клієнт Roblox заблокує виклики `VIM` через обмеження `RobloxScriptSecurity`. Такий підхід працює лише в середовищах із підвищеним рівнем доступу (наприклад, під час автотестування через **Command Bar** або **Plugin** у Roblox Studio). Якщо ж ви робите AI-суперника для власного проєкту в Roblox Studio, замість `VirtualInputManager` краще керувати NPC напряму через `Humanoid:MoveTo()` та `Animator:LoadAnimation()`.
+2. **Точне налаштування анімацій**: при увімкненому `DEBUG = true` у консоль виводитимуться повідомлення `Евристика анімації: rbxassetid://...`. Якщо в конкретній грі якісь рухи розпізнаються неточно, ви можете скопіювати ці `rbxassetid://...` з консолі у таблиці `PUNCH_IDS`, `DODGE_IDS` або `BLOCK_IDS` на початку скрипту і виставити `FALLBACK_ACTION_DETECT = false`.
