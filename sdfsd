@@ -1,31 +1,45 @@
 local Players = game:GetService("Players")
 local VIM = game:GetService("VirtualInputManager")
+local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 
 local CFG = {
-    PUNCH = Enum.KeyCode.MouseButton1,
     BLOCK = Enum.KeyCode.F,
     DODGE = Enum.KeyCode.Space,
     LEFT  = Enum.KeyCode.A,
     RIGHT = Enum.KeyCode.D,
     FWD   = Enum.KeyCode.W,
-    BACK  = Enum.KeyCode.S,
 
     ATTACK_DIST = 9,
     GUARD_DIST  = 12,
-    REACT_MIN = 0.16,   -- мінімальна реакція
-    REACT_MAX = 0.34,   -- максимальна реакція
+    REACT_MIN = 0.16,
+    REACT_MAX = 0.34,
     BLOCK_HOLD = 0.30,
-    MISS_CHANCE = 0.10, -- шанс "промахнутись"
+    MISS_CHANCE = 0.10,
     FEINT_CHANCE = 0.22,
+    DEBUG = true,
 }
+
+local function log(...)
+    if CFG.DEBUG then print("[BOT]", ...) end
+end
 
 -- ===== ввід =====
 local function down(k) VIM:SendKeyEvent(true, k, false, game) end
 local function up(k)   VIM:SendKeyEvent(false, k, false, game) end
-
 local function tap(k, t)
     down(k); task.wait(t or 0.05); up(k)
+end
+
+-- клік ЛКМ по центру екрана (атака)
+local function leftClick(hold)
+    local vp = workspace.CurrentCamera.ViewportSize
+    local x, y = vp.X / 2, vp.Y / 2
+    VIM:SendMouseMoveEvent(x, y, game)
+    task.wait(math.random(15, 40) / 1000)
+    VIM:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, true, game)
+    task.wait(hold or math.random(40, 80) / 1000)
+    VIM:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, false, game)
 end
 
 local function clickAt(x, y)
@@ -36,7 +50,7 @@ local function clickAt(x, y)
     VIM:SendMouseButtonEvent(x, y, Enum.UserInputType.MouseButton1, false, game)
 end
 
--- ===== перевірка видимості кнопки =====
+-- ===== кнопки UI =====
 local function visible(o)
     local x = o
     while x and x ~= game do
@@ -49,16 +63,13 @@ end
 
 local function textOf(o)
     local t = ""
-    if o:IsA("TextLabel") or o:IsA("TextButton") then t = t .. o.Text end
+    if o:IsA("TextLabel") or o:IsA("TextButton") then t = t .. " " .. o.Text end
     for _, c in ipairs(o:GetDescendants()) do
-        if c:IsA("TextLabel") or c:IsA("TextButton") then
-            t = t .. " " .. c.Text
-        end
+        if c:IsA("TextLabel") or c:IsA("TextButton") then t = t .. " " .. c.Text end
     end
     return t:upper()
 end
 
--- ===== універсальний клік по кнопці =====
 local function clickButton(patterns)
     local pg = LP:FindFirstChild("PlayerGui")
     if not pg then return false end
@@ -72,6 +83,7 @@ local function clickButton(patterns)
                     if txt:find(p, 1, true) or name:find(p, 1, true) then
                         local c = g.AbsolutePosition + sz / 2
                         if c.X > 0 and c.Y > 0 then
+                            log("Клік по кнопці:", p, "class=", g.ClassName, "name=", g.Name, "pos=", c)
                             clickAt(c.X, c.Y)
                             return true
                         end
@@ -83,11 +95,12 @@ local function clickButton(patterns)
     return false
 end
 
--- ===== автовхід у бій =====
+-- автовхід у бій
 task.spawn(function()
-    local pats = {"PLAY AGAIN", "REMATCH", "PLAY", "QUICK PLAY", "1V1", "START"}
+    local pats = {"PLAY AGAIN", "REMATCH", "PLAY", "QUICK PLAY", "1V1", "START", "FIGHT"}
     while task.wait(0.8) do
         if clickButton(pats) then
+            log("Натиснув кнопку старту")
             task.wait(math.random(350, 700) / 1000)
         end
     end
@@ -104,19 +117,19 @@ local function getOpponent()
             local rp = pl.Character:FindFirstChild("HumanoidRootPart")
             if h and rp and h.Health > 0 then
                 local d = (rp.Position - my.HumanoidRootPart.Position).Magnitude
-                                if not bestD or d < bestD then best, bestD = pl.Character, d end
+                if not bestD or d < bestD then best, bestD = pl.Character, d end
             end
         end
     end
     return best, bestD
 end
 
--- ===== відстеження анімацій =====
-local PUNCH_W = {"punch","jab","straight","hook","cross","upper","swing","heavy"}
+-- ===== анімації суперника =====
+local PUNCH_W = {"punch","jab","straight","hook","cross","upper","swing","heavy","attack","combo"}
 local DODGE_W = {"dodge","dash","weave","slip","side"}
 local BLOCK_W = {"block","guard"}
 
-local watched, oppAnim = nil, nil
+local watched, oppAnim
 local lastPunch, lastDodge, lastBlock = 0, 0, 0
 
 local function watch(char)
@@ -133,7 +146,7 @@ local function watch(char)
     end)
 end
 
--- ===== людині-подібні дії =====
+-- ===== дії =====
 local function doBlock()
     down(CFG.BLOCK)
     task.wait(CFG.BLOCK_HOLD + math.random(-5, 8) / 100)
@@ -153,9 +166,9 @@ local function doAttack(feint)
     local n = math.random(1, 3)
     for i = 1, n do
         if math.random() < CFG.MISS_CHANCE then
-            task.wait(math.random(12, 22) / 100)   -- "задумався"
+            task.wait(math.random(12, 22) / 100)
         end
-        tap(CFG.PUNCH, math.random(4, 7) / 100)
+        leftClick()
         task.wait(math.random(24, 40) / 100)
         if feint and i == 1 and math.random() < 0.6 then
             tap(CFG.BLOCK, 0.12)
@@ -174,12 +187,12 @@ end
 local pendingReact, nextAttack = 0, 0
 
 task.spawn(function()
+    log("Бот запущено")
     while task.wait(0.04) do
         local opp, dist = getOpponent()
         if opp and dist then
             watch(opp)
 
-            -- побачили удар → плануємо реакцію з затримкою
             if dist < CFG.GUARD_DIST and (tick() - lastPunch) < 0.25 then
                 if pendingReact < tick() - 0.5 then
                     pendingReact = tick()
@@ -188,23 +201,22 @@ task.spawn(function()
                 end
             end
 
-            -- виконуємо реакцію, коли час прийшов
             if pendingReact > 0 and tick() >= pendingReact then
                 pendingReact = 0
-                if math.random() < 0.85 then          -- 15% шанс "не встиг"
+                if math.random() < 0.85 then
                     if math.random() < 0.55 then doDodge() else doBlock() end
                 end
 
             elseif dist < CFG.ATTACK_DIST then
                 if tick() >= nextAttack then
                     local oppBlocking = (tick() - lastBlock) < 0.7
-                    local oppDodging  = (tick() - lastDodge) < 0.5
+                                        local oppDodging  = (tick() - lastDodge) < 0.5
                     if oppBlocking then
-                        doAttack(true)                -- фінт проти блока
+                        doAttack(true)
                     elseif oppDodging then
                         task.wait(math.random(20, 35) / 100)
                         doAttack(false)
-                                            else
+                    else
                         doAttack(math.random() < CFG.FEINT_CHANCE)
                         if math.random() < 0.35 then strafe() end
                     end
